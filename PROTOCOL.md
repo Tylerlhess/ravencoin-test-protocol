@@ -4,6 +4,8 @@ A candidate build is admitted one stage at a time. `bin/admit.py` writes a JSON 
 
 Stages, in order: `version-bits`, `unit`, `functional`, `persistent`.
 
+`check_version_bits.py` on one file only catches two deployments sharing a bit inside that file. Before a composition build, run it with `--across` on every candidate `chainparams.cpp`. A collision across files fails even when each file passes alone.
+
 The security and test-triage workflow is a separate record. `admit.py` does not claim that record. The maintainer stores the workflow report next to the suite results and re-runs a stage after a fix.
 
 ## What a record must contain

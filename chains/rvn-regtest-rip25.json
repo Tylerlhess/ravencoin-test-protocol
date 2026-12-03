@@ -3,8 +3,7 @@
   "network": "regtest",
   "message_start": "43524f57",
   "default_port": 18444,
-  "deployments": ["DEPLOYMENT_PQ", "DEPLOYMENT_PQ_ASSETS"],
+  "deployments": ["DEPLOYMENT_PQ_HYBRID", "DEPLOYMENT_PQ_ASSETS"],
   "datadir": "/home/tyler/ravencoin-program/chains/rvn-regtest-rip25/data",
-  "allow_persistent": true,
-  "note": "Deployment enum names are placeholders until the candidate's consensus/params.h is read. The version-bit check uses the names in chainparams.cpp, not these strings."
+  "allow_persistent": true
 }

@@ -1,7 +1,15 @@
 {
   "id": "mineable",
   "chain": "rvn-regtest-mineable",
-  "unit": ["mineable_*", "asset_regression_*"],
+  "unit": [
+    "mineable_tests",
+    "mineable_chain_tests",
+    "mineable_e2e_tests",
+    "asset_regression_verify_matrix",
+    "asset_regression_cache_ops",
+    "asset_regression_chain",
+    "asset_regression_stress"
+  ],
   "functional": [],
   "persistent": {
     "script": "contrib/mineable_persistent.sh",
