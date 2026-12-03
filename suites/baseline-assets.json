@@ -1,0 +1,16 @@
+{
+  "id": "baseline-assets",
+  "chain": "rvn-regtest-p2ah",
+  "unit": [],
+  "functional": [
+    "test/functional/feature_assets.py",
+    "test/functional/feature_assets_reorg.py",
+    "test/functional/feature_unique_assets.py",
+    "test/functional/feature_restricted_assets.py"
+  ],
+  "persistent": {
+    "script": "contrib/p2ah_cron_stress_test.sh",
+    "datadir_env": "P2AH_DATADIR"
+  },
+  "note": "Run after a candidate's own suite. Persistent reuse of the P2AH runner is only valid on a P2AH candidate; other candidates fail this stage until they have their own runner."
+}

@@ -1,0 +1,11 @@
+{
+  "id": "rip25",
+  "chain": "rvn-regtest-rip25",
+  "unit": [],
+  "functional": [],
+  "persistent": {
+    "script": "contrib/rip25_persistent.sh",
+    "datadir_env": "RIP25_DATADIR"
+  },
+  "note": "Unit and functional names are filled in when the candidate tree is checked out and its test binaries are listed. Empty lists fail the admit stage instead of counting as a pass."
+}

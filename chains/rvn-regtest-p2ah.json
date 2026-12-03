@@ -1,0 +1,9 @@
+{
+  "id": "rvn-regtest-p2ah",
+  "network": "regtest",
+  "message_start": "43524f57",
+  "default_port": 18444,
+  "deployments": ["DEPLOYMENT_ASSETS", "DEPLOYMENT_P2AH"],
+  "datadir": "/home/tyler/ravencoin-program/chains/rvn-regtest-p2ah/data",
+  "allow_persistent": true
+}

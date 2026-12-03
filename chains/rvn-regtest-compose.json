@@ -1,0 +1,10 @@
+{
+  "id": "rvn-regtest-compose",
+  "network": "regtest",
+  "message_start": "43524f57",
+  "default_port": 18444,
+  "deployments": [],
+  "datadir": "/home/tyler/ravencoin-program/chains/rvn-regtest-compose/data",
+  "allow_persistent": false,
+  "note": "Closed until registry/version-bits.md marks the composition assignment confirmed."
+}

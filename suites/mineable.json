@@ -1,0 +1,11 @@
+{
+  "id": "mineable",
+  "chain": "rvn-regtest-mineable",
+  "unit": ["mineable_*", "asset_regression_*"],
+  "functional": [],
+  "persistent": {
+    "script": "contrib/mineable_persistent.sh",
+    "datadir_env": "MINEABLE_DATADIR"
+  },
+  "note": "The persistent script is not in PR 1292 yet. The persistent stage fails until a runner exists and this path is updated. Unit filters are the ones named in the pull request."
+}

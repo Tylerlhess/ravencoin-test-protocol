@@ -1,0 +1,13 @@
+{
+  "id": "p2ah",
+  "chain": "rvn-regtest-p2ah",
+  "unit": ["assetauth_tests"],
+  "functional": [
+    "test/functional/feature_assetauth.py",
+    "test/functional/feature_assetauth_stress.py"
+  ],
+  "persistent": {
+    "script": "contrib/p2ah_cron_stress_test.sh",
+    "datadir_env": "P2AH_DATADIR"
+  }
+}

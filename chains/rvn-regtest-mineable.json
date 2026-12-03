@@ -1,0 +1,9 @@
+{
+  "id": "rvn-regtest-mineable",
+  "network": "regtest",
+  "message_start": "43524f57",
+  "default_port": 18444,
+  "deployments": ["DEPLOYMENT_ASSETS", "DEPLOYMENT_MINEABLE"],
+  "datadir": "/home/tyler/ravencoin-program/chains/rvn-regtest-mineable/data",
+  "allow_persistent": true
+}
