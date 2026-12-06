@@ -3,6 +3,16 @@
 
 The report names the chain, the genesis block, and the height and hash of every
 case. Pass --submit to file that report as an issue on Tylerlhess/Ravencoin.
+
+Pass --explorer-url to upload the report to the chain explorer's test log.
+
+Pass --rpc-url to submit every transaction through the public JSON-RPC gateway
+(https://rvn.llm.badguyty.com/rpc) instead of the local node. The local node
+still builds and signs with its wallet, so start it with -walletbroadcast=0
+and -addnode=badguyty.com:18444: transactions then reach the network only via
+the gateway's sendrawtransaction, and the tester waits for each one to relay
+back to the local mempool before mining. When the wallet holds less than the
+run needs (about 3,700 RVN of burns), it asks the gateway's faucet first.
 """
 
 import argparse
@@ -12,6 +22,8 @@ import secrets
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
 CHAIN_ID = "rvn-regtest-release"
@@ -65,6 +77,121 @@ class Node:
         return hashes
 
 
+class PublicRpc:
+    """JSON-RPC client for the public gateway. Parameters keep their JSON types."""
+
+    def __init__(self, url, timeout=60):
+        self.url = url
+        self.timeout = timeout
+
+    def call(self, method, *params):
+        body = json.dumps({"jsonrpc": "1.0", "id": "tester", "method": method, "params": list(params)}).encode()
+        req = urllib.request.Request(self.url, data=body, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                out = json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            text = exc.read().decode("utf-8", "replace")
+            try:
+                out = json.loads(text)
+            except ValueError:
+                raise RpcError(exc.code, f"gateway http {exc.code}: {text[:200]}")
+        except (urllib.error.URLError, OSError) as exc:
+            raise RpcError(-1, f"gateway unreachable: {exc}")
+        if out.get("error"):
+            err = out["error"]
+            raise RpcError(err.get("code", -1), f"public rpc {method}: {err.get('message')}")
+        return out.get("result")
+
+
+class Submitter:
+    """Sends wallet-built transactions to the network.
+
+    Local mode: the wallet RPC already broadcast them; nothing to do.
+    Public mode: fetch each signed transaction from the wallet, submit it with
+    the gateway's sendrawtransaction, then wait until it relays back to the
+    local mempool so the next generate includes it.
+    """
+
+    def __init__(self, node, public=None, relay_timeout=90):
+        self.node = node
+        self.public = public
+        self.relay_timeout = relay_timeout
+        self.checked_broadcast = False
+        self.submitted = []
+        self.external = set()
+
+    def wallet_tx(self, *args):
+        result = self.node.call(*args)
+        if self.public:
+            self.submit(result)
+        return result
+
+    def submit(self, result):
+        txids = result if isinstance(result, list) else [result]
+        txids = [t for t in txids if isinstance(t, str) and len(t) == 64]
+        for txid in txids:
+            if txid in self.external:
+                continue
+            if not self.checked_broadcast:
+                self.checked_broadcast = True
+                if self._in_local_mempool(txid):
+                    raise RpcError(-1, "the local wallet broadcast this transaction itself; "
+                                       "restart the local node with -walletbroadcast=0 to test public submission")
+            raw = self.node.call("gettransaction", txid)["hex"]
+            try:
+                self.public.call("sendrawtransaction", raw)
+            except RpcError:
+                try:
+                    self.node.call("abandontransaction", txid)
+                except RpcError:
+                    pass
+                raise
+            self.submitted.append(txid)
+        deadline = time.time() + self.relay_timeout
+        waiting = list(txids)
+        while waiting:
+            waiting = [t for t in waiting if not self._in_local_mempool(t)]
+            if not waiting:
+                break
+            if time.time() > deadline:
+                raise RpcError(-1, f"submitted via the gateway but not relayed to the local node within "
+                                   f"{self.relay_timeout}s: {', '.join(waiting)} (is the node peered with badguyty.com:18444?)")
+            time.sleep(1)
+
+    def _in_local_mempool(self, txid):
+        try:
+            self.node.call("getmempoolentry", txid)
+            return True
+        except RpcError:
+            return False
+
+    def broadcast_raw(self, raw):
+        if self.public:
+            return self.public.call("sendrawtransaction", raw)
+        return self.node.call("sendrawtransaction", raw)
+
+
+NEEDED_BALANCE = 4500  # burns for the cases below are about 3,705 RVN plus fees
+
+
+def request_faucet(url, address, timeout=60):
+    body = json.dumps({"address": address}).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        text = exc.read().decode("utf-8", "replace")
+        try:
+            message = json.loads(text).get("error", text)
+        except ValueError:
+            message = f"http {exc.code}"
+        raise RpcError(exc.code, f"faucet: {message}")
+    except (urllib.error.URLError, OSError) as exc:
+        raise RpcError(-1, f"faucet unreachable: {exc}")
+
+
 class Report:
     def __init__(self):
         self.cases = []
@@ -103,10 +230,24 @@ def main():
     parser.add_argument("--mine", type=int, default=1, help="blocks to mine after the cases, as participation")
     parser.add_argument("--report", default="")
     parser.add_argument("--submit", action="store_true", help="file the report as a GitHub issue")
+    parser.add_argument("--rpc-url", default="",
+                        help="submit transactions through this public JSON-RPC gateway, e.g. "
+                             "https://rvn.llm.badguyty.com/rpc (local node needs -walletbroadcast=0)")
+    parser.add_argument("--faucet-url", default="",
+                        help="faucet to request funds from when the wallet is short "
+                             "(default with --rpc-url: the same host's /faucet)")
+    parser.add_argument("--explorer-url", default="",
+                        help="upload the finished report to this explorer endpoint, e.g. "
+                             "https://badguyty.com/api/reports (it is checked against the chain there)")
+    parser.add_argument("--relay-timeout", type=int, default=90,
+                        help="seconds to wait for a gateway-submitted transaction to reach the local mempool")
     args = parser.parse_args()
 
     cli = args.cli or os.environ.get("RAVENCLI", "raven-cli")
     node = Node(cli, args.datadir)
+    public = PublicRpc(args.rpc_url) if args.rpc_url else None
+    sub = Submitter(node, public, args.relay_timeout)
+    wtx = sub.wallet_tx
     report = Report()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     tag = "T" + secrets.token_hex(3).upper()
@@ -124,6 +265,17 @@ def main():
     except RpcError as exc:
         print(f"node RPC failed: {exc}", file=sys.stderr)
         return 2
+
+    if public:
+        try:
+            public_genesis = public.call("getblockhash", 0)
+        except RpcError as exc:
+            print(f"public RPC failed: {exc}", file=sys.stderr)
+            return 2
+        local_genesis = node.call("getblockhash", 0)
+        if public_genesis != local_genesis:
+            print(f"public RPC is on a different chain: genesis {public_genesis} vs local {local_genesis}", file=sys.stderr)
+            return 2
 
     if args.checkpoint:
         height_text, _, want = args.checkpoint.partition(":")
@@ -173,7 +325,24 @@ def main():
             int(height_text), got, "on the seed chain",
         )
 
+    faucet_url = args.faucet_url
+    if not faucet_url and args.rpc_url.rstrip("/").endswith("/rpc"):
+        faucet_url = args.rpc_url.rstrip("/")[:-len("/rpc")] + "/faucet"
     balance = node.call("getbalance")
+    if faucet_url and float(balance) < NEEDED_BALANCE:
+        drip_to = node.call("getnewaddress")
+        try:
+            drip = request_faucet(faucet_url, drip_to)
+            sub.external.add(drip["txid"])
+            sub.submit(drip["txid"])  # already broadcast by the faucet: only waits for relay
+            node.mine(1)
+            tip = node.tip()
+            report.add("faucet_drip", "suggested", "pass", tip["height"], tip["hash"],
+                       f"{drip.get('amount')} RVN from {faucet_url}", [drip["txid"]])
+        except RpcError as exc:
+            tip = node.tip()
+            report.add("faucet_drip", "suggested", "fail", tip["height"], tip["hash"], exc.text[-300:])
+        balance = node.call("getbalance")
     if float(balance) < 1000:
         node.mine(101)
         tip = node.tip()
@@ -191,7 +360,7 @@ def main():
         "pass" if isinstance(checked, dict) and checked.get("ispqaddress") else "fail",
         tip["height"], tip["hash"], f"address={pq_rvn}",
     )
-    issue_txid = node.call("issue", root, 1000, addr, change, 0, "true")
+    issue_txid = wtx("issue", root, 1000, addr, change, 0, "true")
     mined = node.mine(1)
     tip = node.tip()
     listed = node.call("listassets", root, "true")
@@ -199,11 +368,11 @@ def main():
     report.add(
         "issue_root_asset", "required",
         "pass" if str(amount) in ("1000", "1000.00000000") else "fail",
-        tip["height"], mined[-1], f"amount={amount}", [issue_txid],
+        tip["height"], mined[-1], f"amount={amount}", [txid_of(issue_txid)],
     )
 
     def fund(pair):
-        txid = node.call("sendtoaddress", pair.split("|", 1)[1], 1)
+        txid = wtx("sendtoaddress", pair.split("|", 1)[1], 1)
         node.mine(1)
         return txid
 
@@ -212,46 +381,46 @@ def main():
     report.add(
         "fund_pq_anchors", "required", "pass", tip["height"], tip["hash"],
         "funded the witness programs that must sit beside protected asset inputs",
-        fund_ids,
+        [txid_of(t) for t in fund_ids],
     )
 
     fund(addr)
-    transfer_txid = node.call("transfer", root, 2, other, "", 0, change)
+    transfer_txid = wtx("transfer", root, 2, other, "", 0, change)
     mined = node.mine(1)
     tip = node.tip()
-    report.add("transfer_asset", "required", "pass", tip["height"], mined[-1], "transferred 2", [transfer_txid])
+    report.add("transfer_asset", "required", "pass", tip["height"], mined[-1], "transferred 2", [txid_of(transfer_txid)])
 
     fund(addr)
-    reissue_txid = node.call("reissue", root, 5, addr, change)
+    reissue_txid = wtx("reissue", root, 5, addr, change)
     mined = node.mine(1)
     tip = node.tip()
-    report.add("reissue_asset", "required", "pass", tip["height"], mined[-1], "reissued 5", [reissue_txid])
+    report.add("reissue_asset", "required", "pass", tip["height"], mined[-1], "reissued 5", [txid_of(reissue_txid)])
 
     fund(addr)
-    sub_txid = node.call("issue", f"{root}/SUB", 10, addr, change, 0, "true")
+    sub_txid = wtx("issue", f"{root}/SUB", 10, addr, change, 0, "true")
     mined = node.mine(1)
     tip = node.tip()
-    report.add("issue_subasset", "required", "pass", tip["height"], mined[-1], f"{root}/SUB", [sub_txid])
+    report.add("issue_subasset", "required", "pass", tip["height"], mined[-1], f"{root}/SUB", [txid_of(sub_txid)])
 
     fund(addr)
     unique = f"{root}#ONE"
-    unique_txid = node.call("issue", unique, 1, addr, change, 0, "false")
+    unique_txid = wtx("issue", unique, 1, addr, change, 0, "false")
     mined = node.mine(1)
     tip = node.tip()
-    report.add("unique_qty_one", "required", "pass", tip["height"], mined[-1], unique, [unique_txid])
+    report.add("unique_qty_one", "required", "pass", tip["height"], mined[-1], unique, [txid_of(unique_txid)])
 
-    expect_reject(node, report, "unique_bad_qty", "required", lambda: node.call("issue", f"{root}#TWO", 2, addr, change, 0, "false"))
-    expect_reject(node, report, "invalid_asset_name", "required", lambda: node.call("issue", "bad name", 1, addr, change))
+    expect_reject(node, report, "unique_bad_qty", "required", lambda: wtx("issue", f"{root}#TWO", 2, addr, change, 0, "false"))
+    expect_reject(node, report, "invalid_asset_name", "required", lambda: wtx("issue", "bad name", 1, addr, change))
     fund(addr)
-    expect_reject(node, report, "over_transfer", "required", lambda: node.call("transfer", root, 100000000, other, "", 0, change))
+    expect_reject(node, report, "over_transfer", "required", lambda: wtx("transfer", root, 100000000, other, "", 0, change))
 
     locked = f"{tag}LOCK"
-    locked_txid = node.call("issue", locked, 10, addr, change, 0, "false")
+    locked_txid = wtx("issue", locked, 10, addr, change, 0, "false")
     node.mine(1)
     fund(addr)
-    expect_reject(node, report, "nonreissuable_reissue", "required", lambda: node.call("reissue", locked, 1, addr, change))
+    expect_reject(node, report, "nonreissuable_reissue", "required", lambda: wtx("reissue", locked, 1, addr, change))
     tip = node.tip()
-    report.cases[-1]["txids"] = [locked_txid]
+    report.cases[-1]["txids"] = [txid_of(locked_txid)]
 
     estimate = node.call("issuemineabletestrun", tag, 100000, 100, 10)
     floor = node.call("issuemineabletestrun", tag, 1000, 100, 10)
@@ -271,10 +440,10 @@ def main():
     restricted = f"${tag}RES"
     tagged = addr.split("|", 1)[0]
     try:
-        qual_txid = node.call("issuequalifierasset", qual, 10, addr, change)
+        qual_txid = wtx("issuequalifierasset", qual, 10, addr, change)
         node.mine(1)
         fund(addr)
-        tag_txid = node.call("addtagtoaddress", qual, tagged, addr)
+        tag_txid = wtx("addtagtoaddress", qual, tagged, addr)
         mined = node.mine(1)
         tip = node.tip()
         report.add(
@@ -287,7 +456,7 @@ def main():
         report.add("qualifier_tag", "required", "fail", tip["height"], tip["hash"], exc.text[-400:])
     try:
         fund(addr)
-        restricted_txid = node.call("issuerestrictedasset", restricted, 10, qual, addr, change, 0, "true")
+        restricted_txid = wtx("issuerestrictedasset", restricted, 10, qual, addr, change, 0, "true")
         mined = node.mine(1)
         tip = node.tip()
         report.add(
@@ -313,7 +482,7 @@ def main():
     )
 
     raw = node.call("getrawtransaction", txid_of(issue_txid))
-    expect_reject(node, report, "replay_confirmed_tx", "suggested", lambda: node.call("sendrawtransaction", raw))
+    expect_reject(node, report, "replay_confirmed_tx", "suggested", lambda: sub.broadcast_raw(raw))
 
     if args.mine > 0:
         mined = node.mine(args.mine)
@@ -321,6 +490,24 @@ def main():
         report.add("participation_mine", "required", "pass", tip["height"], mined[-1], f"mined {len(mined)} block(s)", mined)
 
     tip = node.tip()
+    if public:
+        deadline = time.time() + args.relay_timeout
+        public_hash = None
+        while time.time() < deadline:
+            try:
+                public_hash = public.call("getbestblockhash")
+            except RpcError:
+                public_hash = None
+            if public_hash == tip["hash"]:
+                break
+            time.sleep(2)
+        report.add(
+            "public_rpc_tip", "required", "pass" if public_hash == tip["hash"] else "fail",
+            tip["height"], tip["hash"],
+            f"gateway tip {public_hash}; {len(sub.submitted)} transaction(s) submitted via {args.rpc_url}",
+            sub.submitted,
+        )
+
     body = {
         "chain_id": args.chain_id,
         "network": "regtest",
@@ -335,6 +522,7 @@ def main():
         "tip": {"height": tip["height"], "hash": tip["hash"]},
         "deployments": {name: forks.get(name, {}) for name in REQUIRED_FORKS},
         "activation_mining": {"blocks": len(mined_for_activation)},
+        "submission": {"mode": "public-rpc", "url": args.rpc_url} if public else {"mode": "local-wallet"},
         "cases": report.cases,
     }
     required_fail = [case for case in report.cases if case["class"] == "required" and case["status"] != "pass"]
@@ -344,6 +532,19 @@ def main():
         json.dump(body, handle, indent=2, sort_keys=True)
         handle.write("\n")
     print(f"report {out_path} result={body['result']} tip={tip['height']} {tip['hash']}")
+
+    if args.explorer_url:
+        try:
+            req = urllib.request.Request(args.explorer_url, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                logged = json.loads(resp.read())
+            state = "verified on chain" if logged.get("verified") else "NOT verified: " + "; ".join(logged.get("problems", [])[:3])
+            print(f"explorer logged {logged.get('id')} ({state})")
+        except urllib.error.HTTPError as exc:
+            print(f"explorer upload failed: http {exc.code} {exc.read().decode('utf-8', 'replace')[:300]}", file=sys.stderr)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            print(f"explorer upload failed: {exc}", file=sys.stderr)
 
     if args.submit:
         title = f"Test report {args.chain_id} height {tip['height']} {tip['hash'][:16]}"
