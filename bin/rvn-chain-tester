@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Mine on the release test chain, exercise asset and transaction edges, and write a report.
+
+The report names the chain, the genesis block, and the height and hash of every
+case. Pass --submit to file that report as an issue on Tylerlhess/Ravencoin.
+"""
+
+import argparse
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+CHAIN_ID = "rvn-regtest-release"
+REQUIRED_FORKS = ("assets", "pq_hybrid", "pq_assets", "assetauth", "mineable_assets")
+REPO = "Tylerlhess/Ravencoin"
+
+
+class RpcError(Exception):
+    def __init__(self, code, text):
+        super().__init__(text)
+        self.code = code
+        self.text = text
+
+
+def txid_of(value):
+    if isinstance(value, list):
+        return value[0] if value else ""
+    return value
+
+
+def parse_cli(text):
+    raw = text.strip()
+    if not raw:
+        return None
+    start = min((i for i, ch in enumerate(raw) if ch in "{["), default=None)
+    if start is None:
+        return raw
+    return json.loads(raw[start:])
+
+
+class Node:
+    def __init__(self, cli, datadir):
+        self.cli = cli
+        self.datadir = datadir
+
+    def call(self, *args):
+        cmd = [self.cli, f"-datadir={self.datadir}", *map(str, args)]
+        done = subprocess.run(cmd, capture_output=True, text=True)
+        if done.returncode != 0:
+            raise RpcError(done.returncode, (done.stderr or done.stdout).strip())
+        return parse_cli(done.stdout)
+
+    def tip(self):
+        info = self.call("getblockchaininfo")
+        return {"height": info["blocks"], "hash": info["bestblockhash"], "info": info}
+
+    def mine(self, count):
+        hashes = self.call("generate", int(count))
+        if isinstance(hashes, str):
+            hashes = [hashes]
+        return hashes
+
+
+class Report:
+    def __init__(self):
+        self.cases = []
+
+    def add(self, case_id, kind, status, height, blockhash, detail, txids=None):
+        self.cases.append({
+            "id": case_id,
+            "class": kind,
+            "status": status,
+            "height": height,
+            "blockhash": blockhash,
+            "txids": txids or [],
+            "detail": detail,
+        })
+        mark = "PASS" if status == "pass" else status.upper()
+        print(f"{mark} {kind} {case_id} height={height} {detail}")
+
+
+def expect_reject(node, report, case_id, kind, fn):
+    tip = node.tip()
+    try:
+        fn()
+    except RpcError as exc:
+        report.add(case_id, kind, "pass", tip["height"], tip["hash"], exc.text.splitlines()[-1][:400])
+        return
+    report.add(case_id, kind, "fail", tip["height"], tip["hash"], "the node accepted a transaction that should have been rejected")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run the Ravencoin release-chain tester")
+    parser.add_argument("--datadir", required=True, help="datadir of a v4.8.1-combined.2 regtest node")
+    parser.add_argument("--cli", default="", help="path to raven-cli (default: beside --ravend, else PATH)")
+    parser.add_argument("--ravend", default="", help="unused at runtime; recorded in the report when set")
+    parser.add_argument("--chain-id", default=CHAIN_ID)
+    parser.add_argument("--checkpoint", default="", help="HEIGHT:HASH that must already be on this chain")
+    parser.add_argument("--mine", type=int, default=1, help="blocks to mine after the cases, as participation")
+    parser.add_argument("--report", default="")
+    parser.add_argument("--submit", action="store_true", help="file the report as a GitHub issue")
+    args = parser.parse_args()
+
+    cli = args.cli or os.environ.get("RAVENCLI", "raven-cli")
+    node = Node(cli, args.datadir)
+    report = Report()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    tag = "T" + secrets.token_hex(3).upper()
+
+    try:
+        version = node.call("--version") if False else subprocess.run(
+            [cli, "--version"], capture_output=True, text=True
+        ).stdout.strip()
+    except OSError as exc:
+        print(f"raven-cli not runnable: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        tip = node.tip()
+    except RpcError as exc:
+        print(f"node RPC failed: {exc}", file=sys.stderr)
+        return 2
+
+    if args.checkpoint:
+        height_text, _, want = args.checkpoint.partition(":")
+        try:
+            got = node.call("getblockhash", int(height_text))
+        except RpcError as exc:
+            print(f"checkpoint block {height_text} is not on this node yet: {exc}", file=sys.stderr)
+            print("Sync to badguyty.com:18444 before mining. Do not run the tester on an empty chain.", file=sys.stderr)
+            return 2
+        if got != want:
+            print(f"this chain diverges at height {height_text}: local {got} seed {want}", file=sys.stderr)
+            return 2
+
+    info = tip["info"]
+    forks = info.get("bip9_softforks", {})
+    missing = [name for name in REQUIRED_FORKS if forks.get(name, {}).get("status") != "active"]
+    mined_for_activation = []
+    if missing:
+        for _ in range(10):
+            mined_for_activation.extend(node.mine(200))
+            tip = node.tip()
+            forks = tip["info"].get("bip9_softforks", {})
+            missing = [name for name in REQUIRED_FORKS if forks.get(name, {}).get("status") != "active"]
+            if not missing:
+                break
+    tip = node.tip()
+    forks = tip["info"].get("bip9_softforks", {})
+    if missing:
+        report.add(
+            "deployments_active", "required", "fail", tip["height"], tip["hash"],
+            "still inactive: " + ", ".join(missing),
+        )
+    else:
+        since = {name: forks[name].get("since") for name in REQUIRED_FORKS}
+        report.add(
+            "deployments_active", "required", "pass", tip["height"], tip["hash"],
+            "active since " + json.dumps(since, sort_keys=True),
+        )
+
+    checkpoint_ok = None
+    if args.checkpoint:
+        height_text, _, want = args.checkpoint.partition(":")
+        got = node.call("getblockhash", int(height_text))
+        checkpoint_ok = got == want
+        report.add(
+            "seed_checkpoint", "required", "pass",
+            int(height_text), got, "on the seed chain",
+        )
+
+    balance = node.call("getbalance")
+    if float(balance) < 1000:
+        node.mine(101)
+        tip = node.tip()
+    report.add("mature_balance", "required", "pass" if float(node.call("getbalance")) >= 500 else "fail",
+               tip["height"], tip["hash"], f"balance={node.call('getbalance')}")
+
+    root = f"{tag}ROOT"
+    addr = node.call("getnewpqassetaddress")
+    other = node.call("getnewpqassetaddress")
+    change = node.call("getnewaddress")
+    pq_rvn = node.call("getnewpqaddress")
+    checked = node.call("validateaddress", pq_rvn)
+    report.add(
+        "pq_receive_address", "suggested",
+        "pass" if isinstance(checked, dict) and checked.get("ispqaddress") else "fail",
+        tip["height"], tip["hash"], f"address={pq_rvn}",
+    )
+    issue_txid = node.call("issue", root, 1000, addr, change, 0, "true")
+    mined = node.mine(1)
+    tip = node.tip()
+    listed = node.call("listassets", root, "true")
+    amount = listed.get(root, {}).get("amount") if isinstance(listed, dict) else None
+    report.add(
+        "issue_root_asset", "required",
+        "pass" if str(amount) in ("1000", "1000.00000000") else "fail",
+        tip["height"], mined[-1], f"amount={amount}", [issue_txid],
+    )
+
+    def fund(pair):
+        txid = node.call("sendtoaddress", pair.split("|", 1)[1], 1)
+        node.mine(1)
+        return txid
+
+    fund_ids = [fund(addr), fund(other)]
+    tip = node.tip()
+    report.add(
+        "fund_pq_anchors", "required", "pass", tip["height"], tip["hash"],
+        "funded the witness programs that must sit beside protected asset inputs",
+        fund_ids,
+    )
+
+    fund(addr)
+    transfer_txid = node.call("transfer", root, 2, other, "", 0, change)
+    mined = node.mine(1)
+    tip = node.tip()
+    report.add("transfer_asset", "required", "pass", tip["height"], mined[-1], "transferred 2", [transfer_txid])
+
+    fund(addr)
+    reissue_txid = node.call("reissue", root, 5, addr, change)
+    mined = node.mine(1)
+    tip = node.tip()
+    report.add("reissue_asset", "required", "pass", tip["height"], mined[-1], "reissued 5", [reissue_txid])
+
+    fund(addr)
+    sub_txid = node.call("issue", f"{root}/SUB", 10, addr, change, 0, "true")
+    mined = node.mine(1)
+    tip = node.tip()
+    report.add("issue_subasset", "required", "pass", tip["height"], mined[-1], f"{root}/SUB", [sub_txid])
+
+    fund(addr)
+    unique = f"{root}#ONE"
+    unique_txid = node.call("issue", unique, 1, addr, change, 0, "false")
+    mined = node.mine(1)
+    tip = node.tip()
+    report.add("unique_qty_one", "required", "pass", tip["height"], mined[-1], unique, [unique_txid])
+
+    expect_reject(node, report, "unique_bad_qty", "required", lambda: node.call("issue", f"{root}#TWO", 2, addr, change, 0, "false"))
+    expect_reject(node, report, "invalid_asset_name", "required", lambda: node.call("issue", "bad name", 1, addr, change))
+    fund(addr)
+    expect_reject(node, report, "over_transfer", "required", lambda: node.call("transfer", root, 100000000, other, "", 0, change))
+
+    locked = f"{tag}LOCK"
+    locked_txid = node.call("issue", locked, 10, addr, change, 0, "false")
+    node.mine(1)
+    fund(addr)
+    expect_reject(node, report, "nonreissuable_reissue", "required", lambda: node.call("reissue", locked, 1, addr, change))
+    tip = node.tip()
+    report.cases[-1]["txids"] = [locked_txid]
+
+    estimate = node.call("issuemineabletestrun", tag, 100000, 100, 10)
+    floor = node.call("issuemineabletestrun", tag, 1000, 100, 10)
+    tip = node.tip()
+    cost_ok = int(float(estimate.get("cost", -1))) == 1000 and int(float(floor.get("cost", -1))) == 500
+    report.add(
+        "mineable_cost_rule", "required", "pass" if cost_ok else "fail",
+        tip["height"], tip["hash"],
+        f"periods cost={estimate.get('cost')} floor={floor.get('cost')} name={estimate.get('mineable_asset')}",
+    )
+    expect_reject(
+        node, report, "mineable_unknown_accrual", "required",
+        lambda: node.call("getmineableaccrual", f"&{tag}"),
+    )
+
+    qual = f"#{tag}KYC"
+    restricted = f"${tag}RES"
+    tagged = addr.split("|", 1)[0]
+    try:
+        qual_txid = node.call("issuequalifierasset", qual, 10, addr, change)
+        node.mine(1)
+        fund(addr)
+        tag_txid = node.call("addtagtoaddress", qual, tagged, addr)
+        mined = node.mine(1)
+        tip = node.tip()
+        report.add(
+            "qualifier_tag", "required", "pass", tip["height"], mined[-1],
+            f"{qual} assigned to {tagged}",
+            [txid_of(qual_txid), txid_of(tag_txid)],
+        )
+    except RpcError as exc:
+        tip = node.tip()
+        report.add("qualifier_tag", "required", "fail", tip["height"], tip["hash"], exc.text[-400:])
+    try:
+        fund(addr)
+        restricted_txid = node.call("issuerestrictedasset", restricted, 10, qual, addr, change, 0, "true")
+        mined = node.mine(1)
+        tip = node.tip()
+        report.add(
+            "restricted_issue", "suggested", "pass", tip["height"], mined[-1],
+            restricted, [txid_of(restricted_txid)],
+        )
+    except RpcError as exc:
+        tip = node.tip()
+        report.add("restricted_issue", "suggested", "fail", tip["height"], tip["hash"], exc.text[-400:])
+
+    owner = root + "!"
+    try:
+        auth = node.call("createassetauthaddress", 1, json.dumps([owner]))
+        tip = node.tip()
+        address = auth.get("address") if isinstance(auth, dict) else str(auth)
+        report.add("p2ah_create_address", "suggested", "pass", tip["height"], tip["hash"], f"address={address}")
+    except RpcError as exc:
+        tip = node.tip()
+        report.add("p2ah_create_address", "suggested", "fail", tip["height"], tip["hash"], exc.text[-300:])
+    expect_reject(
+        node, report, "p2ah_owner_name_required", "suggested",
+        lambda: node.call("createassetauthaddress", 1, json.dumps([root])),
+    )
+
+    raw = node.call("getrawtransaction", txid_of(issue_txid))
+    expect_reject(node, report, "replay_confirmed_tx", "suggested", lambda: node.call("sendrawtransaction", raw))
+
+    if args.mine > 0:
+        mined = node.mine(args.mine)
+        tip = node.tip()
+        report.add("participation_mine", "required", "pass", tip["height"], mined[-1], f"mined {len(mined)} block(s)", mined)
+
+    tip = node.tip()
+    body = {
+        "chain_id": args.chain_id,
+        "network": "regtest",
+        "message_start": "43524f57",
+        "seed": "badguyty.com:18444",
+        "created": stamp,
+        "binary_version": version,
+        "ravend": args.ravend,
+        "genesis_hash": tip["info"].get("genesisblockhash") or node.call("getblockhash", 0),
+        "checkpoint": args.checkpoint,
+        "checkpoint_on_chain": checkpoint_ok,
+        "tip": {"height": tip["height"], "hash": tip["hash"]},
+        "deployments": {name: forks.get(name, {}) for name in REQUIRED_FORKS},
+        "activation_mining": {"blocks": len(mined_for_activation)},
+        "cases": report.cases,
+    }
+    required_fail = [case for case in report.cases if case["class"] == "required" and case["status"] != "pass"]
+    body["result"] = "pass" if not required_fail else "fail"
+    out_path = args.report or os.path.join(os.getcwd(), f"rvn-chain-report-{stamp}.json")
+    with open(out_path, "w", encoding="utf-8") as handle:
+        json.dump(body, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    print(f"report {out_path} result={body['result']} tip={tip['height']} {tip['hash']}")
+
+    if args.submit:
+        title = f"Test report {args.chain_id} height {tip['height']} {tip['hash'][:16]}"
+        filed = subprocess.run(
+            ["gh", "issue", "create", "--repo", REPO, "--title", title, "--body-file", out_path],
+            capture_output=True, text=True,
+        )
+        if filed.returncode != 0:
+            print(filed.stderr.strip() or filed.stdout.strip(), file=sys.stderr)
+            print(f"file this report by hand: https://github.com/{REPO}/issues/new")
+            return 1
+        print(filed.stdout.strip())
+
+    return 0 if body["result"] == "pass" else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except RpcError as exc:
+        print(f"stopped on RPC error: {exc}", file=sys.stderr)
+        sys.exit(1)
