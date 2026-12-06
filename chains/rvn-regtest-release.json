@@ -4,7 +4,7 @@
   "message_start": "43524f57",
   "default_port": 18444,
   "seed": "badguyty.com:18444",
-  "binary": "release_4.8.0 168246956",
+  "binary": "release_4.8.0 641c163f7",
   "deployments": [
     "DEPLOYMENT_ASSETS",
     "DEPLOYMENT_PQ_HYBRID",
@@ -14,7 +14,7 @@
   ],
   "datadir": "/home/tyler/ravencoin-program/chains/rvn-regtest-release/data",
   "allow_persistent": true,
-  "notes": "Shared release test chain, restarted from genesis 2026-12-05 on release_4.8.0 168246956 (reset record results/20261205T234225Z-release-persistent-reset.json). Regtest magic CROW. pq_assets is opened with vbparams=pq_assets:0:999999999999. Seed RPC stays on localhost; the public gateway forwards allowlisted read/broadcast methods to a wallet-less node. v4.8.1-combined.2 peers split on mineable-asset rules.",
+  "notes": "Shared release test chain, restarted from genesis 2026-12-05 on release_4.8.0 641c163f7 (reset record results/20261205T234225Z-release-persistent-reset.json). Regtest magic CROW. pq_assets is opened with vbparams=pq_assets:0:999999999999. Seed RPC stays on localhost; the public gateway forwards allowlisted read/broadcast methods to a wallet-less node. v4.8.1-combined.2 peers split on mineable-asset rules.",
   "public_rpc": "https://rvn.llm.badguyty.com/rpc",
   "faucet": "https://rvn.llm.badguyty.com/faucet"
 }
