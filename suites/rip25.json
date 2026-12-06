@@ -1,7 +1,13 @@
 {
   "id": "rip25",
   "chain": "rvn-regtest-rip25",
-  "unit": ["pqkey_tests", "pqkey_hardening_tests"],
+  "unit": [
+    "pqkey_tests",
+    "pqkey_hardening_tests",
+    "pq_wallet_tests",
+    "rip25_versionbits_tests",
+    "rip25_miner_tests"
+  ],
   "functional": [
     "test/functional/feature_pq_asset_anchor.py",
     "test/functional/feature_pq_asset_authority_selection.py",
@@ -14,5 +20,5 @@
     "script": "contrib/rip25_persistent.sh",
     "datadir_env": "RIP25_DATADIR"
   },
-  "note": "Persistent runner contrib/rip25_persistent.sh is not in the candidate. That stage stays failed until the runner exists."
+  "note": "Persistent runner contrib/rip25_persistent.sh mines the named regtest datadir until pq_hybrid and pq_assets are active. Mainnet windows stay as published. FINDING-067 remains an operator decision."
 }
