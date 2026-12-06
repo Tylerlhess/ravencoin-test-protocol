@@ -3,7 +3,7 @@
 | | |
 | --- | --- |
 | Chain | `rvn-regtest-release` (regtest rules, message start `43524f57`, "CROW") |
-| Build | `release_4.8.0` at `168246956` from https://github.com/Tylerlhess/Ravencoin |
+| Build | `release_4.8.0` at `641c163f7` from https://github.com/Tylerlhess/Ravencoin |
 | P2P seed | `badguyty.com:18444` |
 | Public RPC | `https://rvn.llm.badguyty.com/rpc` (read and broadcast only) |
 | Faucet | `https://rvn.llm.badguyty.com/faucet` |
@@ -82,11 +82,43 @@ python3 bin/rvn-chain-tester \
 - Without `--rpc-url`, the local wallet broadcasts (remove `walletbroadcast=0`), and you need coins from the faucet or from mining.
 - `--submit` also files the report as an issue on `Tylerlhess/Ravencoin` when `gh` is logged in.
 
+## Two ways to run the tester
+
+**Private mode** starts a throwaway regtest node from your `ravend` and runs every case, including the ones the shared chain cannot show: activation boundaries, reorgs, reward payouts and mineable claims in coinbase blocks. It needs no coins and touches nothing outside its temporary datadir.
+
+```bash
+python3 bin/rvn-chain-tester --mode private --ravend ./src/ravend
+```
+
+**Shared mode** runs the network cases on the live chain through your node, within the RVN your wallet holds. It asks the faucet first and skips cases it cannot afford.
+
+```bash
+python3 bin/rvn-chain-tester --datadir "$HOME/rvn-release-test" \
+  --rpc-url https://rvn.llm.badguyty.com/rpc \
+  --explorer-url https://badguyty.com/api/reports
+```
+
+`--list` prints every case; `--groups`, `--only` and `--skip` select. Each rejection case must fail with its expected reason, so an unrelated error never counts as a pass.
+
 ## What the tester covers
 
-Required: the five deployments are active, the checkpoint matches, a mature balance exists, issue, transfer, reissue, sub-asset, unique quantity 1, rejected bad unique quantity, rejected bad name, rejected over-transfer, rejected reissue of a locked asset, the mineable cost rule, a missing mineable schedule, a qualifier tag, one mined participation block, and (with `--rpc-url`) the gateway reaching the same tip.
+83 cases in 13 groups:
 
-Suggested: a post-quantum receive address, a faucet drip, a P2AH address for a new owner token, a rejected P2AH owner name, and a rejected replay of a confirmed transaction. `restricted_issue` currently fails before submission ("requires an owned protected authority asset"): the case does not yet issue the restricted root it needs. That failure is recorded, not hidden.
+| Group | What it checks |
+| --- | --- |
+| chain | every deployment active |
+| pq | RIP-25 addresses, spending PQ RVN with ML-DSA, SIGHASH_ALL only, asset descriptors, recovery ranges |
+| protected | every asset type issued, transferred and reissued under protected-asset rules; anchors required; legacy and P2AH destinations refused |
+| classic | names, units, amounts, duplicates, IPFS, unit lowering, non-reissuable and owner reissue |
+| restricted | verifier strings, tagging, untagging, address and global freezes, restricted transfers, verifier changes |
+| messaging | channel messages via transfer and `sendmessage`, subscriptions |
+| p2ah | address rules and canonical ordering, funding and spending, PQ destinations, missing anchor, 2-of-3 thresholds, tags and freezes |
+| mineable | cost and parameter rules, issuing and extending schedules, cap and duplicate refusals, claims and over-claims (private) |
+| cross | a mineable issue paid from a P2AH input, a restricted asset on a mineable root, a sub-asset after a P2AH spend, PQ tag records |
+| generic | replay, double spend, absurd fee, dust, non-final, bumpfee |
+| rewards | RVN rewards reach PQ holders' spendable outputs, snapshot rules (private) |
+| reorg | asset issue and mineable schedule across invalidate and reconsider (private) |
+| activation | refusals before activation, migrating a legacy owner afterwards (private) |
 
 ## What it does not cover
 

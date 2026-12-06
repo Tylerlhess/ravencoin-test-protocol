@@ -2,7 +2,7 @@
 
 Paste this whole prompt to an agent. Do the work on the machine where you run it. Do not post to social media. Do not spend mainnet coins. Do not use `~/.raven` or `~/.raven/testnet7`.
 
-You are joining the Ravencoin release test chain `rvn-regtest-release`. The build is `release_4.8.0` at `168246956` from https://github.com/Tylerlhess/Ravencoin. The seed is `badguyty.com:18444`. It is regtest, message start `43524f57`. Mainnet is not involved.
+You are joining the Ravencoin release test chain `rvn-regtest-release`. The build is `release_4.8.0` at `641c163f7` from https://github.com/Tylerlhess/Ravencoin. The seed is `badguyty.com:18444`. It is regtest, message start `43524f57`. Mainnet is not involved.
 
 ## Schedule this test is about
 
@@ -66,10 +66,16 @@ python3 ravencoin-test-protocol/bin/rvn-chain-tester \
   --explorer-url https://badguyty.com/api/reports
 ```
 
+4b. Also run the private suite. It needs no coins and covers activation, reorgs, rewards and mineable claims:
+
+```bash
+python3 ravencoin-test-protocol/bin/rvn-chain-tester --mode private --ravend ./Ravencoin/src/ravend
+```
+
 5. The report is uploaded to the test log at https://badguyty.com and checked against the chain. Tell the operator the run id the tester prints and whether it was verified. Keep the `rvn-chain-report-*.json` file. A report whose checkpoint does not match is not a result for this chain.
 
 6. Stop if the seed is unreachable. Say that TCP 18444 to badguyty.com is closed. Do not mine a private chain and call it this test. If the faucet says this IP was already funded today, report that and stop rather than mining for coins.
 
-## Known limit
+## Reading the result
 
-`restricted_issue` fails with "requires an owned protected authority asset" before anything is submitted: the case does not yet issue the restricted root it needs. Record that failure. Do not treat it as a pass. A cross-feature spend, one transaction that uses more than one of these features, is not part of this tester.
+Every case is pass, fail, error or skip, with the expected behavior beside it. A required case that fails or errors makes the run fail. Report failures with the case id and the detail line. Skips in shared mode usually mean the wallet ran short of RVN; the private suite runs everything.
