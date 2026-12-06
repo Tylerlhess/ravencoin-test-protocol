@@ -123,6 +123,72 @@ class RawTx:
         return (out + self.locktime).hex()
 
 
+class WitnessTx:
+    """A transaction with witnesses, for building what a wallet never would. Empty when given no hex."""
+
+    def __init__(self, hexstr=None):
+        self.version, self.vin, self.vout, self.locktime = 2, [], [], b"\0\0\0\0"
+        if hexstr is None:
+            return
+        b = bytes.fromhex(hexstr)
+        self.version = struct.unpack_from("<i", b, 0)[0]
+        i = 4
+        segwit = b[4] == 0 and b[5] == 1
+        if segwit:
+            i = 6
+        n, i = read_compact(b, i)
+        for _ in range(n):
+            prev = b[i:i + 36]
+            i += 36
+            slen, i = read_compact(b, i)
+            script = b[i:i + slen]
+            i += slen
+            self.vin.append([prev, script, b[i:i + 4], []])
+            i += 4
+        n, i = read_compact(b, i)
+        for _ in range(n):
+            value = struct.unpack_from("<q", b, i)[0]
+            i += 8
+            slen, i = read_compact(b, i)
+            self.vout.append((value, b[i:i + slen]))
+            i += slen
+        if segwit:
+            for vin in self.vin:
+                items, i = read_compact(b, i)
+                for _ in range(items):
+                    size, i = read_compact(b, i)
+                    vin[3].append(b[i:i + size])
+                    i += size
+        self.locktime = b[i:i + 4]
+        if i + 4 != len(b):
+            raise ValueError("trailing data after the transaction")
+
+    def add_input(self, txid, vout, script_sig=b"", witness=None, sequence=0xffffffff):
+        prev = bytes.fromhex(txid)[::-1] + struct.pack("<I", vout)
+        self.vin.append([prev, script_sig, struct.pack("<I", sequence), witness or []])
+
+    def add_output(self, value_sat, script):
+        self.vout.append((value_sat, script))
+
+    def hex(self):
+        out = struct.pack("<i", self.version)
+        segwit = any(vin[3] for vin in self.vin)
+        if segwit:
+            out += b"\x00\x01"
+        out += compact_size(len(self.vin))
+        for prev, script, seq, _ in self.vin:
+            out += prev + compact_size(len(script)) + script + seq
+        out += compact_size(len(self.vout))
+        for value, script in self.vout:
+            out += struct.pack("<q", value) + compact_size(len(script)) + script
+        if segwit:
+            for vin in self.vin:
+                out += compact_size(len(vin[3]))
+                for item in vin[3]:
+                    out += compact_size(len(item)) + item
+        return (out + self.locktime).hex()
+
+
 # ---------- blocks (private chain only: X16R headers before the KAWPOW date) ----------
 
 def _merkle_root(hashes):

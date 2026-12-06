@@ -279,14 +279,6 @@ def transfer_to_legacy_rejected(ctx):
     return ctx.expect_reject(lambda: ctx.wtx("transfer", root, 1, ctx.node.call("getnewaddress")), r"canonical PQ-only asset destination")
 
 
-@case("transfer_to_p2ah_rejected", "protected", after=("issue_root_protected",))
-def transfer_to_p2ah_rejected(ctx):
-    """Assets cannot be sent to a P2AH address once protected assets are active."""
-    root = ctx.fx["root"]["name"]
-    j = ctx.node.call("createassetauthaddress", 1, [root + "!"])["address"]
-    return ctx.expect_reject(lambda: ctx.wtx("transfer", root, 1, j), r"canonical PQ-only asset destination")
-
-
 @case("over_transfer", "protected", after=("issue_root_protected",))
 def over_transfer(ctx):
     """Transferring more than the wallet holds is refused."""

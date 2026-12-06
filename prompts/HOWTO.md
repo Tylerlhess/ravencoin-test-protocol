@@ -77,7 +77,7 @@ python3 bin/rvn-chain-tester \
   --explorer-url https://badguyty.com/api/reports
 ```
 
-- `--rpc-url` sends every transaction through the public gateway and waits for it to relay back before mining. If the wallet is short of the ~3,700 RVN the cases burn, it asks the faucet first.
+- `--rpc-url` sends every transaction through the public gateway and waits for it to relay back before mining. If the wallet is short of the ~19,000 RVN the cases burn, it asks the faucet first.
 - `--explorer-url` uploads the report to the test log at https://badguyty.com, where every case's block and transactions are checked against the chain.
 - Without `--rpc-url`, the local wallet broadcasts (remove `walletbroadcast=0`), and you need coins from the faucet or from mining.
 - `--submit` also files the report as an issue on `Tylerlhess/Ravencoin` when `gh` is logged in.
@@ -102,23 +102,37 @@ python3 bin/rvn-chain-tester --datadir "$HOME/rvn-release-test" \
 
 ## What the tester covers
 
-83 cases in 13 groups:
+102 cases in 17 groups:
 
 | Group | What it checks |
 | --- | --- |
 | chain | every deployment active |
 | pq | RIP-25 addresses, spending PQ RVN with ML-DSA, SIGHASH_ALL only, asset descriptors, recovery ranges |
-| protected | every asset type issued, transferred and reissued under protected-asset rules; anchors required; legacy and P2AH destinations refused |
+| protected | every asset type issued, transferred and reissued under protected-asset rules; anchors required; legacy destinations refused |
 | classic | names, units, amounts, duplicates, IPFS, unit lowering, non-reissuable and owner reissue |
 | restricted | verifier strings, tagging, untagging, address and global freezes, restricted transfers, verifier changes |
 | messaging | channel messages via transfer and `sendmessage`, subscriptions |
 | p2ah | address rules and canonical ordering, funding and spending, PQ destinations, missing anchor, 2-of-3 thresholds, tags and freezes |
 | mineable | cost and parameter rules, issuing and extending schedules, cap and duplicate refusals, claims and over-claims (private) |
 | cross | a mineable issue paid from a P2AH input, a restricted asset on a mineable root, a sub-asset after a P2AH spend, PQ tag records |
+| pqscript | witness v3 scripts: RPC rules, owned and partly owned m-of-n, CLTV and CSV locks, a missing signature refused |
+| scriptassets | assets at a script: issue, transfer with change and anchor refresh, reissue by a script-held owner, shared custody, no anchor refused |
+| p2ahchain | bech32m v4 addresses over a 256-bit hash, a three-level chain, a script root, assets held by a P2AH |
+| attacks | hand-built transactions that must fail: sweeping assets with a narrow anchor signature, moving assets with no anchor, spending a P2AH with its preimage alone, a P2SH-wrapped P2AH, moving assets out of a frozen P2AH |
 | generic | replay, double spend, absurd fee, dust, non-final, bumpfee |
 | rewards | RVN rewards reach PQ holders' spendable outputs, snapshot rules (private) |
 | reorg | asset issue and mineable schedule across invalidate and reconsider (private) |
 | activation | refusals before activation, migrating a legacy owner afterwards (private) |
+
+## Running the new groups
+
+The `pqscript`, `scriptassets`, `p2ahchain` and `attacks` groups need a build with witness v3 and native P2AH. Until the live chain moves to that build, run them in private mode:
+
+```bash
+python3 bin/rvn-chain-tester --mode private --ravend ./src/ravend --groups pqscript,scriptassets,p2ahchain,attacks
+```
+
+The attack cases go through relay rules, so they show what a node refuses to accept. The in-tree `feature_rip25_attacks.py` also submits them inside blocks.
 
 ## What it does not cover
 

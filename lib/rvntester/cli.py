@@ -8,7 +8,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from . import cases_assets, cases_features, cases_chain  # noqa: F401  (register cases)
+from . import cases_assets, cases_features, cases_scripts, cases_chain  # noqa: F401  (register cases)
 from .core import CASES, Ctx, Report, run_cases
 from .rpc import Node, PublicRpc, RpcError, http_json
 from .submit import Submitter
@@ -17,7 +17,7 @@ from .private import PrivateChain, mine_until_active, PQ_ASSETS_START
 CHAIN_ID = "rvn-regtest-release"
 REPO = "Tylerlhess/Ravencoin"
 FORKS = cases_assets.REQUIRED_FORKS
-GROUP_ORDER = ["chain", "pq", "protected", "classic", "restricted", "messaging", "p2ah", "mineable", "cross", "generic", "rewards", "reorg", "activation"]
+GROUP_ORDER = ["chain", "pq", "protected", "classic", "restricted", "messaging", "p2ah", "mineable", "cross", "pqscript", "scriptassets", "p2ahchain", "attacks", "generic", "rewards", "reorg", "activation"]
 
 
 def select(args, mode):
