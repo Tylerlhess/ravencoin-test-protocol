@@ -8,6 +8,7 @@ import traceback
 from .rpc import RpcError
 
 CASES = []
+PIN_MAX = 0.00001  # RVN outputs at or below this at a PQ address are treated as pins
 
 
 def case(cid, group, cls="required", private=False, cost=0, after=()):
@@ -114,6 +115,15 @@ class Ctx:
 
     def unspent_for(self, address, minconf=1):
         return [u for u in self.node.call("listunspent", minconf, 9999999, [address])]
+
+    def ordinary_for(self, address, minconf=1):
+        """RVN at a PQ address other than pins (wallet pins are 1 sat). A pin only spends with its whole batch."""
+        return [u for u in self.unspent_for(address, minconf) if float(u["amount"]) > PIN_MAX]
+
+    @staticmethod
+    def holder(address):
+        """The holder ID of an address as RPCs report it ('holderID|pqaddress' for PQ asset outputs)."""
+        return address.split("|", 1)[0]
 
     # ----- expectations -----
     def expect_ok(self, fn, what=""):

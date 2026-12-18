@@ -1,5 +1,7 @@
 """Restricted assets, messaging, P2AH, mineable assets, and the cross-feature combinations."""
 
+import struct
+
 from .core import case, Skip, Expectation
 from .cases_assets import owner_anchor, outpoints, anchor_all
 from . import tx as T
@@ -120,7 +122,7 @@ def freeze_address(ctx):
     op = outpoints(ctx, r)
     if not op:
         raise Expectation(f"wallet holds no {r}")
-    holder_id = ctx.node.call("gettxout", op[0]["txid"], op[0]["vout"], True)["scriptPubKey"]["addresses"][0]
+    holder_id = ctx.holder(ctx.node.call("gettxout", op[0]["txid"], op[0]["vout"], True)["scriptPubKey"]["addresses"][0])
     # Freezes apply to the assetID; transferfromaddress names a PQ-only source by its full descriptor.
     holder_desc = {d.split("|", 1)[0]: d for d in ctx.node.call("listpqassetaddresses")["addresses"]}.get(holder_id)
     if not holder_desc:
@@ -251,15 +253,42 @@ def p2ah_address_rules(ctx):
     return "9 refusals"
 
 
-@case("p2ah_canonical", "p2ah")
+def pinned_owners(ctx, suffix):
+    """Three owner tokens at PQ holders, each placed with its pin (a root and two sub-assets), so a P2AH traces back."""
+    root, desc = ctx.name(suffix), ctx.desc()
+    ctx.wtx("issue", root, 1, desc, "", 0, True)
+    ctx.confirm()
+    for sub in ("A", "B"):
+        ctx.wtx("issue", f"{root}/{sub}", 1, ctx.desc(), "", 0, True)
+        ctx.confirm()
+    return [root + "!", root + "/A!", root + "/B!"]
+
+
+@case("p2ah_untraceable_refused", "p2ah")
+def p2ah_untraceable_refused(ctx):
+    """A P2AH whose signatory doesn't trace back to a pinned PQ owner is refused: an owner nobody issued, or a classic owner."""
+    ctx.expect_reject(lambda: ctx.node.call("createassetauthaddress", 1, ["AAA!"]), r"does not trace back to a PQ-anchored owner")
+    ctx.expect_reject(lambda: ctx.node.call("addassetauthaddress", 1, [ctx.name("NONE") + "!"]), r"does not trace back")
+    legacy = ctx.fx.get("legacy_root")
+    if legacy and ctx.node.call("getassetdata", legacy["name"]):
+        owner = outpoints(ctx, legacy["name"] + "!")
+        out = ctx.node.call("gettxout", owner[0]["txid"], owner[0]["vout"], True) if owner else None
+        if out and not out["scriptPubKey"]["hex"].startswith("51"):
+            ctx.expect_reject(lambda: ctx.node.call("createassetauthaddress", 1, [legacy["name"] + "!"]), r"does not trace back")
+            return "unissued and classic owners refused"
+    return "unissued owners refused"
+
+
+@case("p2ah_canonical", "p2ah", cost=700)
 def p2ah_canonical(ctx):
     """Owner name order does not change the address; getassetauthinfo and validateaddress describe it."""
-    a = ctx.node.call("createassetauthaddress", 2, ["BBB!", "AAA!", "CCC!"])
-    b = ctx.node.call("createassetauthaddress", 2, ["CCC!", "AAA!", "BBB!"])
+    o = pinned_owners(ctx, "CAN")
+    a = ctx.node.call("createassetauthaddress", 2, [o[1], o[0], o[2]])
+    b = ctx.node.call("createassetauthaddress", 2, [o[2], o[0], o[1]])
     if a["address"] != b["address"]:
         raise Expectation("order changed the address")
     info = ctx.node.call("getassetauthinfo", a["preimage"])
-    if info.get("nrequired") != 2 or sorted(info.get("owner_assets", [])) != ["AAA!", "BBB!", "CCC!"]:
+    if info.get("nrequired") != 2 or sorted(info.get("owner_assets", [])) != sorted(o):
         raise Expectation(f"getassetauthinfo: {info}")
     if not ctx.node.call("validateaddress", a["address"]).get("isassetauth"):
         raise Expectation("validateaddress does not flag isassetauth")
@@ -314,9 +343,9 @@ def p2ah_no_anchor_refused(ctx):
             ctx.node.call("lockunspent", True, lock)
 
 
-@case("p2ah_threshold", "p2ah", cost=1000)
+@case("p2ah_threshold", "p2ah", cost=2000)
 def p2ah_threshold(ctx):
-    """A 2-of-3 P2AH spends with two owners held; with one owner held the wallet refuses."""
+    """A 2-of-3 P2AH spends with two owners held; with one owner held (the other at a script it can't sign) the wallet refuses."""
     names = [ctx.name(s) for s in ("TA", "TB", "TC")]
     descs = {}
     for n in names:
@@ -334,10 +363,18 @@ def p2ah_threshold(ctx):
     ctx.confirm()
     if len(out.get("owner_assets_moved", [])) != 2:
         raise Expectation(f"moved {out.get('owner_assets_moved')}")
-    j1 = ctx.node.call("addassetauthaddress", 2, [names[0] + "!", ctx.name("ZX") + "!"])["address"]
+    # The second signatory must trace back to a pinned PQ owner, but this wallet can't sign for it:
+    # put it at a 2-of-2 script with a key from outside the wallet.
+    zx = ctx.name("ZX")
+    ctx.wtx("issue", zx, 1, ctx.desc(), "", 0, False)
+    ctx.confirm()
+    foreign = ctx.node.call("addpqmultisigaddress", 2, [ctx.node.call("getpqpubkey", ctx.node.call("getnewpqaddress")), (b"\x07" * 1312).hex()])
+    ctx.wtx("transfer", zx + "!", 1, foreign["asset_destination"])
+    ctx.confirm()
+    j1 = ctx.node.call("addassetauthaddress", 2, [names[0] + "!", zx + "!"])["address"]
     ctx.wtx("sendtoaddress", j1, 2)
     ctx.confirm()
-    if not ctx.unspent_for(ctx.pq_half(descs[names[0]])):
+    if not ctx.ordinary_for(ctx.pq_half(descs[names[0]])):
         ctx.anchor(descs[names[0]])
     ctx.expect_reject(lambda: ctx.wtx("spendassetauth", j1, {ctx.change: 1}), r"cannot authorize")
     return "2-of-3 spent; 1-of-2-held refused"
@@ -400,10 +437,10 @@ def mineable_tx(ctx, root_fx, marker, payload, burn):
     owner = outpoints(ctx, root + "!")
     if not owner:
         raise Expectation(f"{root}! not in the wallet")
-    anchors = ctx.unspent_for(ctx.pq_half(desc))
+    anchors = ctx.ordinary_for(ctx.pq_half(desc))
     if not anchors:
         ctx.anchor(desc)
-        anchors = ctx.unspent_for(ctx.pq_half(desc))
+        anchors = ctx.ordinary_for(ctx.pq_half(desc))
     anchor = anchors[0]
     need = burn + 0.05
     funds = [u for u in ctx.node.call("listunspent", 1) if u.get("spendable") and float(u["amount"]) >= need
@@ -417,7 +454,7 @@ def mineable_tx(ctx, root_fx, marker, payload, burn):
     change = round(float(fund["amount"]) - burn - 0.02, 8)
     outputs = {ISSUE_BURN["regtest"]: burn, desc: {"transfer": {root + "!": 1}},
                ctx.pq_half(desc): float(anchor["amount"]), ctx.change: change}
-    raw = T.RawTx(ctx.node.call("createrawtransaction", inputs, outputs))
+    raw = T.RawTx(ctx.node.call("createrawtransaction", inputs, T.with_pins(outputs)))
     h160 = bytes.fromhex(ctx.node.call("validateaddress", ctx.asset_id(desc))["scriptPubKey"])[3:23]
     prefix = bytes([0x51, 0x51, 20]) + h160 + bytes([0x75, 0x75])
     raw.add_output(0, T.schedule_script(prefix, marker, payload))
@@ -473,6 +510,29 @@ def mineable_extend_cap(ctx):
     return ctx.expect_reject(lambda: ctx.send_raw(hexstr), r"reissue-cap")
 
 
+@case("mineable_extend_fixed_rate", "mineable", cost=1, after=("mineable_extend_cap",))
+def mineable_extend_fixed_rate(ctx):
+    """An extension adds periods only. Bytes where a new nth once went change nothing."""
+    f = ctx.fx["mine"]
+    before = ctx.node.call("getmineableaccrual", "&" + f["name"])
+    hexstr = mineable_tx(ctx, f, b"E", T.rvne_payload(f["name"], T.COIN) + struct.pack("<i", 1), 1)
+    ctx.send_raw(hexstr)
+    ctx.confirm()
+    after = ctx.node.call("getmineableaccrual", "&" + f["name"])
+    if after["funded_periods"] != before["funded_periods"] + 1:
+        raise Expectation(f"funded periods: {before} -> {after}")
+    if after["matured_periods"] > before["matured_periods"] + 1:
+        raise Expectation(f"maturity sped up: {before} -> {after}")
+    return "one period added, rate unchanged"
+
+
+def claim_outputs(ctx, destination, name, amount):
+    """Coinbase outputs claiming an amount at a destination: a 0 sat pin first when it is a PQ holder."""
+    raw = T.RawTx(ctx.node.call("createrawtransaction", [{"txid": "00" * 32, "vout": 0}],
+                                T.with_pins({destination: {"transfer": {name: amount}}}, pin=0)))
+    return [(value, script) for value, script in raw.vout]
+
+
 @case("mineable_claim", "mineable", private=True, after=("mineable_issue",))
 def mineable_claim(ctx):
     """A miner claims matured periods in the coinbase; accrual resets and the claim is a protected &asset."""
@@ -489,9 +549,7 @@ def mineable_claim(ctx):
         acc = ctx.node.call("getmineableaccrual", name)
         if float(acc["accrued_miner"]) <= 0:
             raise Expectation(f"nothing accrued: {acc}")
-        claim_raw = T.RawTx(ctx.node.call("createrawtransaction", [{"txid": "00" * 32, "vout": 0}],
-                                          {dest: {"transfer": {name: float(acc["accrued_miner"])}}}))
-        result, bhash = T.mine_coinbase(ctx.node, payout, [(0, claim_raw.vout[0][1])])
+        result, bhash = T.mine_coinbase(ctx.node, payout, claim_outputs(ctx, dest, name, float(acc["accrued_miner"])))
         if result is None:
             break
         tries.append(result)
@@ -512,11 +570,12 @@ def mineable_over_claim_refused(ctx):
     acc = ctx.node.call("getmineableaccrual", name)
     too_much = float(acc["accrued_miner"]) + 50  # at most one period (1 unit) can mature in the next block
     dest = ctx.desc()
-    claim_raw = T.RawTx(ctx.node.call("createrawtransaction", [{"txid": "00" * 32, "vout": 0}], {dest: {"transfer": {name: too_much}}}))
     payout = bytes.fromhex(ctx.node.call("validateaddress", ctx.change)["scriptPubKey"])
-    result, _ = T.mine_coinbase(ctx.node, payout, [(0, claim_raw.vout[0][1])])
+    result, _ = T.mine_coinbase(ctx.node, payout, claim_outputs(ctx, dest, name, too_much))
     if result is None:
         raise Expectation(f"a block claiming {too_much} {name} was accepted with {acc['accrued_miner']} accrued")
+    if "pin" in result:
+        raise Expectation(f"refused for the pin, not the amount: {result}")
     return f"refused: {result}"
 
 
@@ -534,12 +593,12 @@ def cross_mineable_with_p2ah_burn(ctx):
     ctx.anchor(rootfx["desc"])  # after funding: an ordinary send may spend an existing anchor
     p2ah_utxo = ctx.node.call("listassetauthutxos", j["address"])[0]
     owner = outpoints(ctx, rootfx["name"] + "!")[0]
-    anchor = ctx.unspent_for(ctx.pq_half(rootfx["desc"]))[0]
+    anchor = ctx.ordinary_for(ctx.pq_half(rootfx["desc"]))[0]
     inputs = [{"txid": owner["txid"], "vout": owner["vout"]}, {"txid": anchor["txid"], "vout": anchor["vout"]},
               {"txid": p2ah_utxo["txid"], "vout": p2ah_utxo["vout"]}]
     outputs = {ISSUE_BURN["regtest"]: 500, rootfx["desc"]: {"transfer": {rootfx["name"] + "!": 1}},
                ctx.pq_half(rootfx["desc"]): float(anchor["amount"]), ctx.change: round(float(p2ah_utxo["amount"]) - 500 - 0.02, 8)}
-    raw = T.RawTx(ctx.node.call("createrawtransaction", inputs, outputs))
+    raw = T.RawTx(ctx.node.call("createrawtransaction", inputs, T.with_pins(outputs)))
     h160 = bytes.fromhex(ctx.node.call("validateaddress", ctx.asset_id(rootfx["desc"]))["scriptPubKey"])[3:23]
     raw.add_output(0, T.schedule_script(bytes([0x51, 0x51, 20]) + h160 + bytes([0x75, 0x75]), b"M",
                                         T.rvnm_payload(rootfx["name"], 10 * T.COIN, T.COIN, 5)))
@@ -558,7 +617,7 @@ def cross_mineable_with_p2ah_burn(ctx):
 def cross_restricted_on_mineable_root(ctx):
     """A root with a mineable schedule can also carry a restricted asset $ROOT."""
     f = ctx.fx["mine"]
-    if not ctx.unspent_for(ctx.pq_half(f["desc"])):
+    if not ctx.ordinary_for(ctx.pq_half(f["desc"])):
         ctx.anchor(f["desc"])
     ctx.wtx("issuerestrictedasset", "$" + f["name"], 10, "true", ctx.desc(), "", 0, True)
     ctx.confirm()

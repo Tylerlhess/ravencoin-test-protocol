@@ -1,6 +1,7 @@
 """Chain state, RIP-25 post-quantum RVN, protected assets (bit 13), and the classic asset rules."""
 
 from .core import case, Skip, Expectation
+from . import tx as T
 
 REQUIRED_FORKS = ("assets", "messaging_restricted", "transfer_script", "pq_hybrid", "pq_assets", "assetauth", "mineable_assets")
 
@@ -8,7 +9,7 @@ REQUIRED_FORKS = ("assets", "messaging_restricted", "transfer_script", "pq_hybri
 def owner_anchor(ctx, name):
     """Make sure the descriptor holding NAME! (fixture) has a funded anchor."""
     desc = ctx.fx[name]["desc"]
-    if not ctx.unspent_for(ctx.pq_half(desc)):
+    if not ctx.ordinary_for(ctx.pq_half(desc)):
         ctx.anchor(desc)
     return desc
 
@@ -20,8 +21,8 @@ def anchor_all(ctx, asset):
     for op in outpoints(ctx, asset):
         out = ctx.node.call("gettxout", op["txid"], op["vout"], True)
         addrs = (out or {}).get("scriptPubKey", {}).get("addresses", [])
-        desc = descs.get(addrs[0]) if addrs else None
-        if desc and not ctx.unspent_for(ctx.pq_half(desc)):
+        desc = descs.get(ctx.holder(addrs[0])) if addrs else None
+        if desc and not ctx.ordinary_for(ctx.pq_half(desc)):
             ctx.anchor(desc, mine=False)
             funded = True
     if funded:
@@ -333,6 +334,123 @@ def reissue_chaining_rejected(ctx):
         return ctx.expect_reject(lambda: ctx.wtx("reissue", root, 1, ctx.desc()), r"reissue-chaining-not-allowed|anchor|already")
     finally:
         ctx.confirm()
+
+
+# ---------------- post-quantum pins (5.0.1) ----------------
+
+PIN_MISSING = r"bad-pq-pin-missing"
+PIN_SPEND = r"bad-pq-pin-spend"
+
+
+def rvn_outputs_to(tx, address):
+    """(n, value) of the RVN outputs of a decoded transaction paying this address."""
+    return [(o["n"], float(o["value"])) for o in tx["vout"]
+            if "asset" not in o["scriptPubKey"] and address in o["scriptPubKey"].get("addresses", [])]
+
+
+def asset_outputs_at(tx, desc):
+    holder = desc.split("|", 1)[0]
+    return [o for o in tx["vout"] if "asset" in o["scriptPubKey"]
+            and any(a.split("|", 1)[0] == holder for a in o["scriptPubKey"].get("addresses", []))]
+
+
+def plain_coin(ctx, minimum):
+    """A spendable classical coin to pay fees, never a PQ coin."""
+    for u in ctx.node.call("listunspent", 1):
+        if u.get("spendable") and float(u["amount"]) >= minimum and "|" not in u.get("address", ""):
+            if not ctx.node.call("validateaddress", u["address"]).get("ispqaddress"):
+                return u
+    raise Skip(f"no plain UTXO of {minimum} RVN")
+
+
+def signed_raw(ctx, inputs, outputs):
+    signed = ctx.node.call("signrawtransaction", ctx.node.call("createrawtransaction", inputs, outputs))
+    if not signed.get("complete"):
+        raise Expectation(f"signing failed: {signed.get('errors')}")
+    return signed["hex"]
+
+
+@case("pin_wallet_issue", "pins", cost=500)
+def pin_wallet_issue(ctx):
+    """A wallet issue to a PQ holder pays it a 1 sat pin, ahead of the asset and owner outputs."""
+    name, desc = ctx.name("PIN"), ctx.desc()
+    txid = ctx.wtx("issue", name, 100, desc, "", 0, True)[0]
+    ctx.confirm()
+    tx = ctx.node.call("getrawtransaction", txid, True)
+    pins = rvn_outputs_to(tx, ctx.pq_half(desc))
+    assets = asset_outputs_at(tx, desc)
+    if len(pins) != 1 or abs(pins[0][1] - T.PIN) > 1e-12:
+        raise Expectation(f"RVN to the holder: {pins}, expected one 1 sat pin")
+    if sorted(o["scriptPubKey"]["asset"]["name"] for o in assets) != [name, name + "!"]:
+        raise Expectation(f"asset outputs at the holder: {[o['scriptPubKey'].get('asset') for o in assets]}")
+    if pins[0][0] > min(o["n"] for o in assets):
+        raise Expectation(f"the pin (output {pins[0][0]}) comes after the issue outputs")
+    coins = {o["scriptPubKey"]["asset"]["name"]: {"txid": txid, "vout": o["n"]} for o in assets}
+    ctx.fx["pin"] = {"name": name, "desc": desc, "pin": {"txid": txid, "vout": pins[0][0]},
+                     "asset": coins[name], "owner": coins[name + "!"]}
+    return f"{name}: 1 sat pin at output {pins[0][0]}, issue outputs {sorted(o['n'] for o in assets)}"
+
+
+@case("pin_spend_without_batch_refused", "pins", after=("pin_wallet_issue",))
+def pin_spend_without_batch_refused(ctx):
+    """A pin can't be spent alone, or with only part of its batch (the asset without the owner token)."""
+    f = ctx.fx["pin"]
+    fee = plain_coin(ctx, 1)
+    alone = signed_raw(ctx, [f["pin"], {"txid": fee["txid"], "vout": fee["vout"]}],
+                       {ctx.change: round(float(fee["amount"]) - 0.01, 8)})
+    first = ctx.expect_reject(lambda: ctx.send_raw(alone), PIN_SPEND, "the pin alone")
+    dest = ctx.desc()
+    part = signed_raw(ctx, [f["pin"], f["asset"], {"txid": fee["txid"], "vout": fee["vout"]}],
+                      T.with_pins({dest: {"transfer": {f["name"]: 100}}, ctx.change: round(float(fee["amount"]) - 0.01, 8)}))
+    ctx.expect_reject(lambda: ctx.send_raw(part), PIN_SPEND, "the pin with half its batch")
+    if ctx.node.call("gettxout", f["pin"]["txid"], f["pin"]["vout"], True) is None:
+        raise Expectation("the pin is gone")
+    return first
+
+
+@case("pin_missing_refused", "pins", after=("pin_wallet_issue",))
+def pin_missing_refused(ctx):
+    """A hand-built transfer to a PQ holder without RVN to it is refused; the same with a 1 sat pin is accepted."""
+    f = ctx.fx["pin"]
+    ctx.anchor(f["desc"])
+    anchor = ctx.ordinary_for(ctx.pq_half(f["desc"]))[0]
+    dest = ctx.desc()
+    inputs = [f["asset"], {"txid": anchor["txid"], "vout": anchor["vout"]}]
+    outputs = {dest: {"transfer": {f["name"]: 100}}, ctx.pq_half(f["desc"]): round(float(anchor["amount"]) - 0.01, 8)}
+    bare = signed_raw(ctx, inputs, outputs)
+    refused = ctx.expect_reject(lambda: ctx.send_raw(bare), PIN_MISSING, "no pin")
+    txid = ctx.send_raw(signed_raw(ctx, inputs, T.with_pins(outputs)))
+    ctx.confirm()
+    pins = rvn_outputs_to(ctx.node.call("getrawtransaction", txid, True), ctx.pq_half(dest))
+    if [v for _, v in pins] != [T.PIN]:
+        raise Expectation(f"RVN to the new holder: {pins}")
+    ctx.fx["pin"]["asset"] = None  # moved, signed by ordinary RVN; the old pin still holds the owner token
+    return refused
+
+
+@case("pin_third_party_deposit", "pins", cost=500, after=("pin_wallet_issue",))
+def pin_third_party_deposit(ctx):
+    """A small deposit from someone else carries its own pin; the holder's pin is untouched and the deposit pin is bound to it."""
+    f = ctx.fx["pin"]
+    other, other_desc = ctx.name("PIND"), ctx.desc()
+    ctx.wtx("issue", other, 1000, other_desc, "", 0, True)
+    ctx.confirm()
+    txid = ctx.wtx("transfer", other, 1, f["desc"])[0]
+    ctx.confirm()
+    tx = ctx.node.call("getrawtransaction", txid, True)
+    pins = rvn_outputs_to(tx, ctx.pq_half(f["desc"]))
+    if [v for _, v in pins] != [T.PIN]:
+        raise Expectation(f"RVN to the receiving holder: {pins}, expected its own 1 sat pin")
+    if any(v["txid"] == f["pin"]["txid"] and v["vout"] == f["pin"]["vout"] for v in tx["vin"]):
+        raise Expectation("the deposit spent the holder's pin")
+    if ctx.node.call("gettxout", f["pin"]["txid"], f["pin"]["vout"], True) is None:
+        raise Expectation("the holder's pin is gone")
+    fee = plain_coin(ctx, 1)
+    deposit_pin = {"txid": txid, "vout": pins[0][0]}
+    alone = signed_raw(ctx, [deposit_pin, {"txid": fee["txid"], "vout": fee["vout"]}],
+                       {ctx.change: round(float(fee["amount"]) - 0.01, 8)})
+    ctx.expect_reject(lambda: ctx.send_raw(alone), PIN_SPEND, "the deposit pin without the deposit")
+    return f"1 {other} arrived with its own pin at output {pins[0][0]}; the holder's pin is untouched"
 
 
 # ---------------- classic asset rules ----------------

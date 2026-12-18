@@ -237,19 +237,33 @@ def script_assets_reissue(ctx):
     return "owner stayed at the script"
 
 
-@case("script_assets_no_anchor_refused", "scriptassets", cost=500)
-def script_assets_no_anchor_refused(ctx):
-    """Without RVN at the script a holding can't move; funding the script fixes that."""
+@case("script_assets_pin_signs", "scriptassets", cost=500)
+def script_assets_pin_signs(ctx):
+    """With only its pin at the script, a holding moves: the pin signs with its whole batch, and the change is pinned again."""
     script = owned_script(ctx)
     name = ctx.name("SNA")
-    ctx.wtx("issue", name, 10, script["asset_destination"], "", 0, True)
+    issued = ctx.wtx("issue", name, 10, script["asset_destination"], "", 0, True)[0]
     ctx.confirm()
-    ctx.expect_reject(lambda: ctx.wtx("transfer", name, 1, ctx.desc()), r"funded matching PQ anchor")
+    coins = ctx.unspent_for(script["address"])
+    if len(coins) != 1 or float(coins[0]["amount"]) != T.PIN:
+        raise Expectation(f"RVN at the script after the issue: {[c['amount'] for c in coins]}, expected one 1 sat pin")
+    pin = (coins[0]["txid"], coins[0]["vout"])
+    if pin[0] != issued:
+        raise Expectation("the pin isn't from the issue")
+    txid = ctx.wtx("transfer", name, 1, ctx.desc())[0]
+    ctx.confirm()
+    tx = ctx.node.call("getrawtransaction", txid, True)
+    if pin not in [(i["txid"], i["vout"]) for i in tx["vin"]]:
+        raise Expectation("the transfer didn't spend the pin")
+    back = sorted((n, a, s[:4]) for n, a, s in asset_outputs(ctx, txid))
+    if (name, 9.0, HELD_AT_SCRIPT) not in back or (name + "!", 1.0, HELD_AT_SCRIPT) not in back:
+        raise Expectation(f"the batch didn't come back to the script: {back}")
+    repinned = [o for o in tx["vout"] if "asset" not in o["scriptPubKey"]
+                and script["address"] in o["scriptPubKey"].get("addresses", [])]
+    if not repinned:
+        raise Expectation("no new pin at the script")
     require_balance(ctx, name, 10)
-    fund_anchors(ctx, script["address"])
-    ctx.wtx("transfer", name, 1, ctx.desc())
-    ctx.confirm()
-    return "refused, then allowed"
+    return "the pin signed with its batch; 9 and the owner token back at the script, re-pinned"
 
 
 @case("script_assets_shared_custody", "scriptassets", cost=500)
@@ -281,10 +295,11 @@ def issue_root(ctx, suffix, quantity=10):
     return name, desc
 
 
-@case("p2ah_address_form", "p2ahchain")
+@case("p2ah_address_form", "p2ahchain", cost=500)
 def p2ah_address_form(ctx):
     """A P2AH address commits to a 256-bit hash: witness version 4 with a 32-byte program."""
-    info = ctx.node.call("createassetauthaddress", 1, ["AAA!"])
+    name, _desc = issue_root(ctx, "PAF")
+    info = ctx.node.call("createassetauthaddress", 1, [name + "!"])
     if len(info["hash"]) != 64:
         raise Expectation(f"hash is {len(info['hash']) // 2} bytes")
     spk = ctx.node.call("validateaddress", info["address"])["scriptPubKey"]
@@ -388,7 +403,9 @@ def attack_narrow_anchor_sweep(ctx):
         tx = T.WitnessTx(signed["hex"])
         for coin in outpoints(ctx, name):
             tx.add_input(coin["txid"], coin["vout"])
-        value_out, spk = asset_output_for(ctx, ctx.desc(), name, 100)
+        dest = ctx.desc()
+        tx.add_output(1, bytes.fromhex(ctx.node.call("validateaddress", ctx.pq_half(dest))["scriptPubKey"]))  # its pin
+        value_out, spk = asset_output_for(ctx, dest, name, 100)
         tx.add_output(value_out, spk)
         refused.append(ctx.expect_reject(lambda: ctx.send_raw(tx.hex()), r"hash type"))
     require_balance(ctx, name, 100)
@@ -405,7 +422,7 @@ def attack_narrow_anchor_rpc(ctx):
     outpoint, value = fund(ctx, script["address"], 3)
     coin = outpoints(ctx, name)[0]
     raw = ctx.node.call("createrawtransaction", [outpoint, {"txid": coin["txid"], "vout": coin["vout"]}],
-                        {ctx.desc(): {"transfer": {name: 100}}, ctx.change: round(value - FEE, 8)})
+                        T.with_pins({ctx.desc(): {"transfer": {name: 100}}, ctx.change: round(value - FEE, 8)}))
     return ctx.expect_reject(lambda: ctx.node.call("signrawtransaction", raw, None, None, "SINGLE|ANYONECANPAY"),
                              r"require SIGHASH_ALL")
 
@@ -415,8 +432,13 @@ def attack_no_anchor_raw(ctx):
     """Consensus refuses moving a protected asset with no anchor input, whatever the wallet would do."""
     name, _desc = issue_root(ctx, "NAR")
     coin = outpoints(ctx, name)[0]
-    raw = ctx.node.call("createrawtransaction", [{"txid": coin["txid"], "vout": coin["vout"]}],
-                        {ctx.desc(): {"transfer": {name: 10}}})
+    # A pin for the recipient, so the anchor rule is what refuses it; the pin is paid from the
+    # inputs, which are the asset alone, so a second input pays it without coming from the holder.
+    fee = [u for u in ctx.node.call("listunspent", 1) if u.get("spendable") and float(u["amount"]) > 1
+           and not ctx.node.call("validateaddress", u["address"]).get("ispqaddress")][0]
+    raw = ctx.node.call("createrawtransaction", [{"txid": coin["txid"], "vout": coin["vout"]}, {"txid": fee["txid"], "vout": fee["vout"]}],
+                        T.with_pins({ctx.desc(): {"transfer": {name: 10}}, ctx.change: round(float(fee["amount"]) - FEE, 8)}))
+    raw = ctx.node.call("signrawtransaction", raw)["hex"]
     return ctx.expect_reject(lambda: ctx.send_raw(raw), r"bad-pq-asset-anchor")
 
 
@@ -440,7 +462,8 @@ def attack_wrapped_p2ah(ctx):
     info = ctx.node.call("createassetauthaddress", 1, [name + "!"])
     preimage = bytes.fromhex(info["preimage"])
     redeem = bytes([0x54, 0x20]) + hashlib.sha256(preimage).digest()
-    p2sh = ctx.node.call("decodescript", redeem.hex())["p2sh"]
+    # decodescript no longer offers a P2SH spelling for a P2AH script; build it (regtest P2SH version 196)
+    p2sh = T.b58check(bytes([196]) + T.hash160(redeem))
     outpoint, value = fund(ctx, p2sh, 3)
     tx = T.WitnessTx()
     tx.add_input(outpoint["txid"], outpoint["vout"], T.push(redeem), [preimage])

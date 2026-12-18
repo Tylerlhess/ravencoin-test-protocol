@@ -2,7 +2,7 @@
 
 Paste this whole prompt to an agent. Do the work on the machine where you run it. Do not post to social media. Do not spend mainnet coins. Do not use `~/.raven` or `~/.raven/testnet7`.
 
-You are joining the Ravencoin release test chain `rvn-regtest-release`. The build is `release_4.8.0` at `641c163f7` from https://github.com/Tylerlhess/Ravencoin. The seed is `badguyty.com:18444`. It is regtest, message start `43524f57`. Mainnet is not involved.
+You are joining the Ravencoin release test chain `rvn-regtest-release`. The build is `release_5.0.1-fixes` at `379eb95af` (5.0.1, not tagged yet, no binary release) from https://github.com/Tylerlhess/Ravencoin; build it from source. The seed is `badguyty.com:18444`. It is regtest, message start `43524f57`. Mainnet is not involved.
 
 ## Schedule this test is about
 
@@ -12,18 +12,18 @@ Mainnet signaling, only after miners run this build:
 - 2027-02-01 through 2028-02-01: P2AH (bit 14)
 - 2027-03-01: mineable assets (bit 15)
 
-Thresholds are 1714/2016 for all four. This regtest chain already has every deployment active from height 1500. Protected-asset rules on it require a post-quantum destination.
+Thresholds are 1714/2016 for all four. This regtest chain was restarted from genesis on 2026-12-17 for 5.0.1. Every deployment is active from height 1500. Protected-asset rules on it require a post-quantum destination, and every asset paid to a post-quantum address needs an RVN pin in the same transaction. Run 5.0.1: a 5.0.0 node would accept blocks that break the 5.0.1 rules.
 
 ## Checkpoint
 
-Height 1600 must be `048cb7c2436e717063e954e6fd88059bf806281fbfd7898e368f0a78402e6a11`. If it is not, you are on a different chain (the chain was restarted on 2026-12-05; the old `4d8ff957…` checkpoint is gone). Stop and sync. Do not mine until that hash matches.
+Height 1600 must be `25fb04c6450e88eee280077a042263c9a10dd6f38fa62c9f372f3e5c30e9b48d`. If it is not, you are on a different chain (the chain was restarted on 2026-12-17; the old `048cb7c2…` checkpoint is gone). Stop and sync. Do not mine until that hash matches.
 
 ## Do this
 
 1. Build the node (RIP-25 needs the pinned liboqs 0.16.0 from `depends`):
 
 ```bash
-git clone --branch release_4.8.0 https://github.com/Tylerlhess/Ravencoin.git
+git clone --branch release_5.0.1-fixes https://github.com/Tylerlhess/Ravencoin.git
 cd Ravencoin
 make -C depends -j"$(nproc)" NO_QT=1
 ./autogen.sh
@@ -61,7 +61,7 @@ python3 ravencoin-test-protocol/bin/rvn-chain-tester \
   --datadir "$HOME/rvn-release-test" \
   --cli ./Ravencoin/src/raven-cli \
   --ravend ./Ravencoin/src/ravend \
-  --checkpoint 1600:048cb7c2436e717063e954e6fd88059bf806281fbfd7898e368f0a78402e6a11 \
+  --checkpoint 1600:25fb04c6450e88eee280077a042263c9a10dd6f38fa62c9f372f3e5c30e9b48d \
   --rpc-url https://rvn.llm.badguyty.com/rpc \
   --explorer-url https://badguyty.com/api/reports
 ```
